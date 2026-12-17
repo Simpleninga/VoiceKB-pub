@@ -93,27 +93,27 @@ final class AsrModel: ObservableObject {
         ],
         .cohere: [
             FileSpec(name: "tokens.txt", size: 207_432, sha256: nil),
-            FileSpec(name: "cohere-decoder.int8.onnx", size: 199_935_724, sha256: nil),
-            FileSpec(name: "cohere-encoder.int8.onnx", size: 754_558_826, sha256: nil),
+            FileSpec(name: "cohere-decoder.int8.onnx", size: 199_935_724, sha256: "2cf352c3c11f894d5bee528a5adbaa66751dd541655996085e3fb0d7a52ed706"),
+            FileSpec(name: "cohere-encoder.int8.onnx", size: 754_558_826, sha256: "7625f9d004119645e2060e4838ac89eeece62b7908d69b210a4d33af56723104"),
         ],
         .qwen3: [
             FileSpec(name: "config.json", size: 291, sha256: nil),
             FileSpec(name: "tokenizer_config.json", size: 12_487, sha256: nil),
             FileSpec(name: "merges.txt", size: 1_671_853, sha256: nil),
             FileSpec(name: "vocab.json", size: 2_776_833, sha256: nil),
-            FileSpec(name: "encoder.mlmodelc/analytics/coremldata.bin", size: 243, sha256: nil),
-            FileSpec(name: "encoder.mlmodelc/coremldata.bin", size: 410, sha256: nil),
+            FileSpec(name: "encoder.mlmodelc/analytics/coremldata.bin", size: 243, sha256: "b7b2f965675599770536fa7ddd7ae03cf1142c83be8a3bc482df9aafdc77a2ef"),
+            FileSpec(name: "encoder.mlmodelc/coremldata.bin", size: 410, sha256: "fcb4e95f7bfa666fe7cc1e3d20c0a8efd4d5fa8f9e9925598f41f604adb9e7cb"),
             FileSpec(name: "encoder.mlmodelc/model.mil", size: 256_500, sha256: nil),
-            FileSpec(name: "encoder.mlmodelc/weights/weight.bin", size: 187_011_584, sha256: nil),
-            FileSpec(name: "decoder_part1.mlmodelc/analytics/coremldata.bin", size: 243, sha256: nil),
-            FileSpec(name: "decoder_part1.mlmodelc/coremldata.bin", size: 2_262, sha256: nil),
+            FileSpec(name: "encoder.mlmodelc/weights/weight.bin", size: 187_011_584, sha256: "10817f37129f6aee37cd9f58d648e177c78b4ae49c257ad27760ccf53a2f5f36"),
+            FileSpec(name: "decoder_part1.mlmodelc/analytics/coremldata.bin", size: 243, sha256: "f7776ea953946df25fa3bc07690ec571f79f3a13c6279dcc6e288dd506abb401"),
+            FileSpec(name: "decoder_part1.mlmodelc/coremldata.bin", size: 2_262, sha256: "8380b46875a2970bff20f23c1169554cfdda7a4f5d8b8f62305934d64e1cdc9b"),
             FileSpec(name: "decoder_part1.mlmodelc/model.mil", size: 776_878, sha256: nil),
-            FileSpec(name: "decoder_part1.mlmodelc/weights/weight.bin", size: 220_638_208, sha256: nil),
-            FileSpec(name: "decoder_part2.mlmodelc/analytics/coremldata.bin", size: 243, sha256: nil),
-            FileSpec(name: "decoder_part2.mlmodelc/coremldata.bin", size: 2_251, sha256: nil),
+            FileSpec(name: "decoder_part1.mlmodelc/weights/weight.bin", size: 220_638_208, sha256: "cbe0c311025afcb7c7492060dd649ee900fb97f477e42b65ea27918299032b60"),
+            FileSpec(name: "decoder_part2.mlmodelc/analytics/coremldata.bin", size: 243, sha256: "bbfbf71c9da373cf802138fd9687da0865d274f0aaa27e6c89608381b87fc120"),
+            FileSpec(name: "decoder_part2.mlmodelc/coremldata.bin", size: 2_251, sha256: "d8479ce21e541157b3ecba01c29e531a158ffaa9c95af7068af8e60cd5b6e18d"),
             FileSpec(name: "decoder_part2.mlmodelc/model.mil", size: 784_680, sha256: nil),
-            FileSpec(name: "decoder_part2.mlmodelc/weights/weight.bin", size: 376_830_720, sha256: nil),
-            FileSpec(name: "embeddings.bin", size: 311_164_928, sha256: nil),
+            FileSpec(name: "decoder_part2.mlmodelc/weights/weight.bin", size: 376_830_720, sha256: "1b2d078d7f3d90c66344327e08b751d342f240968c8d5d77b653bfd444196c87"),
+            FileSpec(name: "embeddings.bin", size: 311_164_928, sha256: "e80150119fa5f7e56e85aed64c3a02d5c78eb7a37cfdcb973d0987316f15bee2"),
         ],
     ]
 
@@ -346,6 +346,12 @@ final class AsrModel: ObservableObject {
             let via = host.contains("hf-mirror") ? "国内镜像" : "直连"
             do {
                 try await streamFile(remote: remote, part: part, expectSize: f.size, kind: kind, before: before, total: total, via: via, allowCellular: allowCellular)
+                if let want = f.sha256 {
+                    guard await Self.sha256(part) == want else {
+                        try? fm.removeItem(at: part)
+                        throw Server.Fail(msg: "\(f.name) 校验没过")
+                    }
+                }
                 if fm.fileExists(atPath: url.path) { try? fm.removeItem(at: url) }
                 try fm.moveItem(at: part, to: url)
                 return
@@ -369,7 +375,7 @@ final class AsrModel: ObservableObject {
         }
         if off == expectSize { return }
 
-        let cfg = URLSessionConfiguration.default
+        let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 300
         cfg.allowsCellularAccess = allowCellular
@@ -392,11 +398,15 @@ final class AsrModel: ObservableObject {
             }
             if http.statusCode == 206 {
                 guard !data.isEmpty else { throw Server.Fail(msg: "分片为空") }
+                if let cr = http.value(forHTTPHeaderField: "Content-Range"), !cr.hasPrefix("bytes \(off)-") {
+                    throw Server.Fail(msg: "分片偏移不符（\(cr)）")
+                }
                 try h.write(contentsOf: data)
                 off += data.count
             } else if http.statusCode == 200 {
                 // 服务器直接返回整文件（通常很小如 config.json / analytics）
                 try h.truncate(atOffset: 0)
+                try h.seek(toFileOffset: 0)
                 try h.write(contentsOf: data)
                 off = data.count
                 updateProgress(kind: kind, done: before + off, total: total, via: via)

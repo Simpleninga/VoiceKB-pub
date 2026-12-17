@@ -1,5 +1,6 @@
 import Accelerate
 import CoreML
+import CryptoKit
 import Foundation
 
 /// OpenAI Whisper / Qwen3-ASR 标准 128-bin log-mel 特征提取器（16 kHz，400 点 Hann 窗，160 hop，Slaney mel）。
@@ -251,6 +252,28 @@ private final class Qwen3AneRunner {
     private let invFreq: [Float]
     private let one: DecInputs
     private let many: DecInputs
+    let integrityReport: String
+
+    private static let weightHashes: [(String, String)] = [
+        ("encoder.mlmodelc/weights/weight.bin", "10817f37129f6aee37cd9f58d648e177c78b4ae49c257ad27760ccf53a2f5f36"),
+        ("decoder_part1.mlmodelc/weights/weight.bin", "cbe0c311025afcb7c7492060dd649ee900fb97f477e42b65ea27918299032b60"),
+        ("decoder_part2.mlmodelc/weights/weight.bin", "1b2d078d7f3d90c66344327e08b751d342f240968c8d5d77b653bfd444196c87"),
+        ("embeddings.bin", "e80150119fa5f7e56e85aed64c3a02d5c78eb7a37cfdcb973d0987316f15bee2"),
+    ]
+
+    private static func verifyWeights(in dir: URL) -> String {
+        var bad: [String] = []
+        for (rel, want) in weightHashes {
+            let u = dir.appendingPathComponent(rel)
+            guard let h = try? FileHandle(forReadingFrom: u) else { bad.append(rel + "(missing)"); continue }
+            defer { try? h.close() }
+            var s = SHA256()
+            while let d = try? h.read(upToCount: 4 << 20), !d.isEmpty { s.update(data: d) }
+            let got = s.finalize().map { String(format: "%02x", $0) }.joined()
+            if got != want { bad.append(rel) }
+        }
+        return bad.isEmpty ? "OK" : "BAD:" + bad.joined(separator: ",")
+    }
 
     private struct DecInputs {
         let slots: Int
@@ -295,6 +318,7 @@ private final class Qwen3AneRunner {
         invFreq = (0..<(headDim / 2)).map { 1.0 / powf(theta, Float(2 * $0) / Float(headDim)) }
         one = try DecInputs(slots: 1, cfg: cfg)
         many = try DecInputs(slots: cfg.prefill, cfg: cfg)
+        integrityReport = Self.verifyWeights(in: dir)
     }
 
     private func embed(_ token: Int32) -> [Float16] {
@@ -313,36 +337,45 @@ private final class Qwen3AneRunner {
         guard frames > 0 else { return [] }
         let melMin = melData.min() ?? 0, melMax = melData.max() ?? 0
         let window = cfg.window_frames, hidden = cfg.hidden_size
+        let melRowStride = encMel.strides[2].intValue
+        let melColStride = encMel.strides[3].intValue
+        let maskColStride = encMask.strides[3].intValue
         var rows: [[Float16]] = []
         var start = 0
-        var encInfo = ""
+        var encMin: Float = .infinity, encMax: Float = -.infinity
         while start < frames {
             let n = min(window, frames - start)
             let p = encMel.dataPointer.assumingMemoryBound(to: Float16.self)
             for bin in 0..<128 {
                 let srcRow = bin * frames + start
-                let dstRow = bin * window
+                let dstRow = bin * melRowStride
                 for t in 0..<window {
-                    p[dstRow + t] = t < n ? Float16(melData[srcRow + t]) : 0
+                    p[dstRow + t * melColStride] = t < n ? Float16(melData[srcRow + t]) : 0
                 }
             }
             let valid = (n / cfg.chunk_frames) * cfg.tokens_per_chunk + (n % cfg.chunk_frames + 7) / 8
             let m = encMask.dataPointer.assumingMemoryBound(to: Float16.self)
-            for i in 0..<cfg.window_tokens { m[i] = i < valid ? 0 : -10000 }
+            for i in 0..<cfg.window_tokens { m[i * maskColStride] = i < valid ? 0 : -10000 }
 
             let out = try encoder.prediction(from: MLDictionaryFeatureProvider(dictionary: ["mel": encMel, "token_mask": encMask]))
                 .featureValue(for: "audio_embeddings")!.multiArrayValue!
-            if encInfo.isEmpty {
-                encInfo = "enc=\(out.shape.map(\.intValue))/\(out.strides.map(\.intValue))/t\(out.dataType.rawValue)"
-            }
             let o = out.dataPointer.assumingMemoryBound(to: Float16.self)
             let stride = out.strides[1].intValue
             for i in 0..<valid {
-                rows.append(Array(UnsafeBufferPointer(start: o + i * stride, count: hidden)))
+                let row = Array(UnsafeBufferPointer(start: o + i * stride, count: hidden))
+                for v in row {
+                    let fv = Float(v)
+                    if fv < encMin { encMin = fv }
+                    if fv > encMax { encMax = fv }
+                }
+                rows.append(row)
             }
             start += n
         }
-        diagInfo = String(format: "f=%d mel=[%.2f,%.2f] r=%d %@", frames, melMin, melMax, rows.count, encInfo)
+        diagInfo = String(format: "sha=%@ f=%d mel=[%.2f,%.2f] r=%d enc=[%.2f,%.2f] ws=%@/%@",
+                          integrityReport, frames, melMin, melMax, rows.count, encMin, encMax,
+                          one.write.strides.map(\.intValue).description,
+                          many.write.strides.map(\.intValue).description)
         return rows
     }
 
@@ -369,7 +402,10 @@ private final class Qwen3AneRunner {
             done = end
         }
         var logits = try run(rows[(rows.count - 1)...], one, position: &position)
-        let logInfo = "log=\(logits.shape.map(\.intValue))/\(logits.strides.map(\.intValue))/t\(logits.dataType.rawValue)"
+        let top3 = Self.topK(logits, k: 3).map { String(format: "%d:%.1f", $0.0, $0.1) }.joined(separator: ",")
+        let embSample = embed(Self.asrText)
+        let embMin = embSample.map(Float.init).min() ?? 0
+        let embMax = embSample.map(Float.init).max() ?? 0
         var next = Self.argmax(logits)
         if next == Self.imEnd { next = Self.argmax(logits, skipping: Self.imEnd) }
         var generated: [Int32] = [next]
@@ -383,7 +419,10 @@ private final class Qwen3AneRunner {
             sameRun = (next == prev) ? sameRun + 1 : 1
             if sameRun >= 12 { break }
         }
-        diagInfo += " \(logInfo) toks=\(generated.prefix(8).map(String.init).joined(separator: ",")) n=\(generated.count)"
+        diagInfo += String(format: " emb=[%.2f,%.2f] top3=%@ toks=%@ n=%d",
+                           embMin, embMax, top3,
+                           generated.prefix(8).map(String.init).joined(separator: ","),
+                           generated.count)
         let text = tokenizer.decode(generated.filter { $0 != Self.imEnd }.map { Int($0) })
         if let r = text.range(of: "<asr_text>") {
             return String(text[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -398,19 +437,27 @@ private final class Qwen3AneRunner {
         let s = input.sin.dataPointer.assumingMemoryBound(to: Float16.self)
         let m = input.mask.dataPointer.assumingMemoryBound(to: Float16.self)
         let w = input.write.dataPointer.assumingMemoryBound(to: Float16.self)
-        w.update(repeating: 0, count: maxSeq * slots)
+
+        let eRow = input.embeds.strides[1].intValue
+        let cRow = input.cos.strides[2].intValue
+        let sRow = input.sin.strides[2].intValue
+        let mRow = input.mask.strides[2].intValue
+        let wRow = input.write.strides[2].intValue
+        let wCol = input.write.strides[3].intValue
+
+        w.update(repeating: 0, count: maxSeq * wRow)
         for t in 0..<slots {
             let k = min(t, n - 1), p = position + k
             rows[rows.startIndex + k].withUnsafeBufferPointer {
-                (e + t * hidden).update(from: $0.baseAddress!, count: hidden)
+                (e + t * eRow).update(from: $0.baseAddress!, count: hidden)
             }
-            if t < n { w[p * slots + t] = 1 }
+            if t < n { w[p * wRow + t * wCol] = 1 }
             for i in 0..<headDim {
                 let angle = Float(p) * invFreq[i % (headDim / 2)]
-                c[t * headDim + i] = Float16(Foundation.cos(angle))
-                s[t * headDim + i] = Float16(Foundation.sin(angle))
+                c[t * cRow + i] = Float16(Foundation.cos(angle))
+                s[t * sRow + i] = Float16(Foundation.sin(angle))
             }
-            let row = m + t * maxSeq
+            let row = m + t * mRow
             row.update(repeating: 0, count: p + 1)
             if p + 1 < maxSeq {
                 (row + p + 1).update(repeating: -10000, count: maxSeq - p - 1)
@@ -447,6 +494,23 @@ private final class Qwen3AneRunner {
         }
         return best
     }
+
+    private static func topK(_ logits: MLMultiArray, k: Int) -> [(Int32, Float)] {
+        let n = logits.shape.last!.intValue
+        let stride = logits.strides.last!.intValue
+        let p = logits.dataPointer.assumingMemoryBound(to: Float16.self)
+        var top: [(Int32, Float)] = []
+        top.reserveCapacity(k + 1)
+        for i in 0..<n {
+            let v = Float(p[i * stride])
+            if top.count < k || v > top.last!.1 {
+                top.append((Int32(i), v))
+                top.sort { $0.1 > $1.1 }
+                if top.count > k { top.removeLast() }
+            }
+        }
+        return top
+    }
 }
 
 /// 本机离线语音识别（Qwen3-ASR-0.6B CoreML-ANE，需要 iOS 18+）。
@@ -481,7 +545,7 @@ final class Qwen3AneAsr: @unchecked Sendable {
             let r = try Qwen3AneRunner(dir: dir)
             runnerBox = r
             resetTries()
-            log?(String(format: "Qwen3-ASR ANE 模型加载 %.1f 秒", Date().timeIntervalSince(t)))
+            log?(String(format: "Qwen3-ASR ANE 模型加载 %.1f 秒 (sha=%@)", Date().timeIntervalSince(t), r.integrityReport))
             return r
         } catch {
             log?("Qwen3-ASR ANE 加载失败：\(error.localizedDescription)")
