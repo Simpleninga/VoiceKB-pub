@@ -163,6 +163,45 @@ final class XAsrTests: XCTestCase {
         XCTAssertEqual(chunks.reduce(0) { $0 + $1.count }, long.count)
     }
 
+    func testCohereRealChinese() throws {
+        let dir = URL(fileURLWithPath: "/tmp/cohere")
+        let wav = dir.appendingPathComponent("zh1.wav")
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: wav.path), "CI 未准备 Cohere 测试模型")
+        let data = try Data(contentsOf: wav)
+        var off = 12
+        var pcm: [Float] = []
+        while off + 8 <= data.count {
+            let id = String(data: data[off..<(off + 4)], encoding: .ascii) ?? ""
+            let sz = Int(data[(off + 4)..<(off + 8)].withUnsafeBytes { $0.load(as: UInt32.self).littleEndian })
+            if id == "data" {
+                let slice = data[(off + 8)..<min(data.count, off + 8 + sz)]
+                pcm = slice.withUnsafeBytes { raw in
+                    let p = raw.bindMemory(to: Int16.self)
+                    return (0..<(slice.count / 2)).map { Float(p[$0]) / 32768.0 }
+                }
+                break
+            }
+            off += 8 + sz
+        }
+        XCTAssertGreaterThan(pcm.count, 16_000)
+        let done = expectation(description: "cohere decode")
+        var got = ""
+        CohereAsr.shared.resetTries()
+        CohereAsr.shared.begin(dir: dir) { text, final, err in
+            XCTAssertNil(err, "Cohere 出错：\(err ?? "")")
+            if final {
+                got = text ?? ""
+                done.fulfill()
+            }
+        }
+        CohereAsr.shared.feed(pcm)
+        CohereAsr.shared.end()
+        wait(for: [done], timeout: 30)
+        print("XASR: Cohere 2 Nano 识别结果 =", got)
+        XCTAssertGreaterThan(got.count, 5, "Cohere 2 Nano 应识别出中文内容，实际：\(got)")
+        CohereAsr.shared.unload()
+    }
+
     func testWhisperMelExtractorShape() {
         let ext = WhisperMelExtractor()
         let pcm = (0..<16_000).map { 0.2 * sinf(Float($0) * 2 * .pi * 440 / 16_000) }

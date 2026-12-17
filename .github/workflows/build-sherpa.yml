@@ -118,34 +118,30 @@ jobs:
               return []
           }
 
-          let wav = loadWav("/tmp/zh1.wav")
+          let wavFull = loadWav("/tmp/zh1.wav")
+          let wav = Array(wavFull.prefix(16000 * 3))
           print("WAV samples:", wav.count, "sec:", Double(wav.count)/16000.0)
+          fflush(stdout)
           let melExt = WhisperMelExtractor()
           let (mel, frames) = melExt.extract(wav)
           let mn = mel.min() ?? 0, mx = mel.max() ?? 0
           let nans = mel.filter { !$0.isFinite }.count
           print("Mel frames:", frames, "min:", mn, "max:", mx, "nans:", nans)
+          fflush(stdout)
 
           let dir = URL(fileURLWithPath: "/tmp/qwen3")
-          let cfg = try! JSONDecoder().decode(Qwen3AneConfig.self, from: Data(contentsOf: dir.appendingPathComponent("config.json")))
           let tok = Qwen3BpeTokenizer()
           try! tok.load(from: dir.appendingPathComponent("vocab.json"))
           print("encodeSimple('language Chinese'):", tok.encodeSimple("language Chinese"))
-
-          let encCfg = MLModelConfiguration(); encCfg.computeUnits = .all
-          let enc = try! MLModel(contentsOf: dir.appendingPathComponent("encoder.mlmodelc"), configuration: encCfg)
-          print("Encoder inputs:", enc.modelDescription.inputDescriptionsByName.mapValues { ($0.multiArrayConstraint?.shape, $0.multiArrayConstraint?.dataType.rawValue) })
-          print("Encoder outputs:", enc.modelDescription.outputDescriptionsByName.mapValues { ($0.multiArrayConstraint?.shape, $0.multiArrayConstraint?.dataType.rawValue) })
-
-          let p2Cfg = MLModelConfiguration(); p2Cfg.computeUnits = .all; p2Cfg.functionName = "decode"
-          let p2 = try! MLModel(contentsOf: dir.appendingPathComponent("decoder_part2.mlmodelc"), configuration: p2Cfg)
-          print("Decoder2 inputs:", p2.modelDescription.inputDescriptionsByName.mapValues { ($0.multiArrayConstraint?.shape, $0.multiArrayConstraint?.dataType.rawValue) })
-          print("Decoder2 outputs:", p2.modelDescription.outputDescriptionsByName.mapValues { ($0.multiArrayConstraint?.shape, $0.multiArrayConstraint?.dataType.rawValue) })
-
-          let runner = try! Qwen3AneRunner(dir: dir)
           fflush(stdout)
+
+          let t0 = Date()
+          let runner = try! Qwen3AneRunner(dir: dir)
+          print(String(format: "Loaded runner in %.1fs", Date().timeIntervalSince(t0)))
+          fflush(stdout)
+          let t1 = Date()
           let text = try! runner.transcribe(wav)
-          print("TRANSCRIPT:", text)
+          print(String(format: "Transcribed in %.1fs -> %@", Date().timeIntervalSince(t1), text))
           fflush(stdout)
           SWIFT
           # Expose private types for diagnostic compile on macOS
@@ -156,14 +152,14 @@ jobs:
           s = s.replace("guard #available(iOS 18.0, *)", "guard #available(macOS 15.0, iOS 18.0, *)")
           s = s.replace("private struct Qwen3AneConfig", "struct Qwen3AneConfig")
           s = s.replace("private final class Qwen3AneRunner", "final class Qwen3AneRunner")
-          s = s.replace("c.computeUnits = .cpuAndNeuralEngine", "c.computeUnits = .cpuOnly")
-          s = s.replace("generated.count < 256", "generated.count < 20")
+          s = s.replace("c.computeUnits = .cpuAndNeuralEngine", "c.computeUnits = .cpuAndGPU")
+          s = s.replace("generated.count < 256", "generated.count < 5")
           s = s.replace("let o = out.dataPointer.assumingMemoryBound(to: Float16.self)", 'print("ENC_OUT shape:", out.shape, "strides:", out.strides, "dtype:", out.dataType.rawValue); fflush(stdout); let o = out.dataPointer.assumingMemoryBound(to: Float16.self)')
-          s = s.replace("var next = Self.argmax(logits)", 'print("LOGITS shape:", logits.shape, "strides:", logits.strides, "dtype:", logits.dataType.rawValue); fflush(stdout); var next = Self.argmax(logits); print("FIRST_TOK:", next); fflush(stdout)')
-          s = s.replace("generated.append(next)", 'generated.append(next); print("TOK:", next); fflush(stdout)')
+          s = s.replace("var next = Self.argmax(logits)", 'print("LOGITS shape:", logits.shape, "strides:", logits.strides, "dtype:", logits.dataType.rawValue); fflush(stdout); var next = Self.argmax(logits); print("FIRST_TOK:", next, "raw:", tokenizer.decode([Int(next)])); fflush(stdout)')
+          s = s.replace("generated.append(next)", 'generated.append(next); print("TOK:", next, "raw:", tokenizer.decode([Int(next)])); fflush(stdout)')
           # Remove CohereAsr/AsrText refs in Qwen3AneAsr wrapper so standalone swiftc compiles cleanly
           idx = s.index("/// 本机离线语音识别（Qwen3-ASR-0.6B CoreML-ANE")
           open("/tmp/qwen3_core.swift", "w").write(s[:idx])
           PY
           swiftc -O /tmp/qwen3_core.swift /tmp/main.swift -o /tmp/diag
-          /tmp/diag
+          python3 -c 'import subprocess; subprocess.run(["/tmp/diag"], timeout=150)' || echo "DIAG_EXIT=$?"

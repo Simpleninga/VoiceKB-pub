@@ -16,7 +16,7 @@ private final class CohereRecognizer {
         func path(_ name: String) -> UnsafePointer<CChar> { c(dir.appendingPathComponent(name).path) }
         var cfg = SherpaOnnxOfflineRecognizerConfig()
         cfg.feat_config.sample_rate = 16_000
-        cfg.feat_config.feature_dim = 80
+        cfg.feat_config.feature_dim = 128
         cfg.model_config.cohere_transcribe.encoder = path("cohere-encoder.int8.onnx")
         cfg.model_config.cohere_transcribe.decoder = path("cohere-decoder.int8.onnx")
         cfg.model_config.cohere_transcribe.language = c("zh")
