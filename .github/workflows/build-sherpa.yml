@@ -1,0 +1,154 @@
+name: build-sherpa-ios
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - name: Install tools
+        run: brew install wget cmake
+
+      - name: Clone sherpa-onnx master (with Cohere Transcribe 2.0 Nano v2 support)
+        run: |
+          git clone --depth 1 https://github.com/k2-fsa/sherpa-onnx.git /tmp/sherpa-onnx
+          cd /tmp/sherpa-onnx
+          git log -n 5 --oneline
+
+      - name: Build SherpaOnnxC.xcframework
+        run: |
+          cd /tmp/sherpa-onnx
+          bash ./build-ios-shared-sherpa-with-static-onnxruntime.sh
+          ls -lh build-ios-shared-sherpa-with-static-onnxruntime/sherpa-onnx-*-ios-shared-onnxruntime-static.xcframework.zip
+
+      - name: Publish to GitHub Release sherpa-cohere-v2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ZIP=$(ls /tmp/sherpa-onnx/build-ios-shared-sherpa-with-static-onnxruntime/sherpa-onnx-*-ios-shared-onnxruntime-static.xcframework.zip | head -n 1)
+          cp "$ZIP" /tmp/SherpaOnnxC-cohere-v2.xcframework.zip
+          shasum -a 256 /tmp/SherpaOnnxC-cohere-v2.xcframework.zip | tee /tmp/sha256.txt
+          gh release delete sherpa-cohere-v2 --yes || true
+          gh release create sherpa-cohere-v2 \
+            /tmp/SherpaOnnxC-cohere-v2.xcframework.zip \
+            /tmp/sha256.txt \
+            --title "SherpaOnnxC iOS (with Cohere Transcribe 2.0 Nano v2)" \
+            --notes "Built from k2-fsa/sherpa-onnx master ($(cd /tmp/sherpa-onnx && git rev-parse --short HEAD))"
+
+  diag-qwen3:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Qwen3-ASR ANE and Chinese test WAV
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, concurrent.futures
+          repo = "xpchu/Qwen3-ASR-0.6B-CoreML-ANE"
+          base = f"https://huggingface.co/{repo}/resolve/main/"
+          dst = "/tmp/qwen3"
+          files = [
+              "config.json", "tokenizer_config.json", "merges.txt", "vocab.json",
+              "encoder.mlmodelc/analytics/coremldata.bin",
+              "encoder.mlmodelc/coremldata.bin",
+              "encoder.mlmodelc/model.mil",
+              "encoder.mlmodelc/weights/weight.bin",
+              "decoder_part1.mlmodelc/analytics/coremldata.bin",
+              "decoder_part1.mlmodelc/coremldata.bin",
+              "decoder_part1.mlmodelc/model.mil",
+              "decoder_part1.mlmodelc/weights/weight.bin",
+              "decoder_part2.mlmodelc/analytics/coremldata.bin",
+              "decoder_part2.mlmodelc/coremldata.bin",
+              "decoder_part2.mlmodelc/model.mil",
+              "decoder_part2.mlmodelc/weights/weight.bin",
+              "embeddings.bin",
+          ]
+          def dl(f):
+              p = os.path.join(dst, f)
+              os.makedirs(os.path.dirname(p), exist_ok=True)
+              subprocess.check_call(["curl", "-fsSL", "-o", p, base + f])
+              return f
+          with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+              list(ex.map(dl, files))
+          subprocess.check_call(["curl", "-fsSL", "-o", "/tmp/zh1.wav", "https://huggingface.co/csukuangfj/sherpa-onnx-cohere-transcribe-2.0-nano-int8/resolve/main/test_wavs/cmn_hans_cn-1759__row_000709.wav"])
+          print("Downloaded Qwen3-ASR + zh1.wav")
+          PY
+
+      - name: Run Qwen3AneAsr diagnostic on macOS Apple Silicon
+        run: |
+          cat > /tmp/diag.swift <<'SWIFT'
+          import Foundation
+          import CoreML
+          import Accelerate
+
+          // Load 16-bit PCM WAV
+          func loadWav(_ path: String) -> [Float] {
+              let data = try! Data(contentsOf: URL(fileURLWithPath: path))
+              // find "data" chunk
+              var off = 12
+              while off + 8 <= data.count {
+                  let id = String(data: data[off..<off+4], encoding: .ascii) ?? ""
+                  let sz = Int(data[off+4..<off+8].withUnsafeBytes { $0.load(as: UInt32.self).littleEndian })
+                  if id == "data" {
+                      let pcm = data[(off+8)..<min(data.count, off+8+sz)]
+                      let count = pcm.count / 2
+                      var out = [Float](repeating: 0, count: count)
+                      pcm.withUnsafeBytes { raw in
+                          let p = raw.bindMemory(to: Int16.self)
+                          for i in 0..<count { out[i] = Float(p[i]) / 32768.0 }
+                      }
+                      return out
+                  }
+                  off += 8 + sz
+              }
+              return []
+          }
+
+          let wav = loadWav("/tmp/zh1.wav")
+          print("WAV samples:", wav.count, "sec:", Double(wav.count)/16000.0)
+          let melExt = WhisperMelExtractor()
+          let (mel, frames) = melExt.extract(wav)
+          let mn = mel.min() ?? 0, mx = mel.max() ?? 0
+          let nans = mel.filter { !$0.isFinite }.count
+          print("Mel frames:", frames, "min:", mn, "max:", mx, "nans:", nans)
+
+          let dir = URL(fileURLWithPath: "/tmp/qwen3")
+          let cfg = try! JSONDecoder().decode(Qwen3AneConfig.self, from: Data(contentsOf: dir.appendingPathComponent("config.json")))
+          let tok = Qwen3BpeTokenizer()
+          try! tok.load(from: dir.appendingPathComponent("vocab.json"))
+          print("encodeSimple('language Chinese'):", tok.encodeSimple("language Chinese"))
+
+          let encCfg = MLModelConfiguration(); encCfg.computeUnits = .all
+          let enc = try! MLModel(contentsOf: dir.appendingPathComponent("encoder.mlmodelc"), configuration: encCfg)
+          print("Encoder inputs:", enc.modelDescription.inputDescriptionsByName.mapValues { ($0.multiArrayConstraint?.shape, $0.multiArrayConstraint?.dataType.rawValue) })
+          print("Encoder outputs:", enc.modelDescription.outputDescriptionsByName.mapValues { ($0.multiArrayConstraint?.shape, $0.multiArrayConstraint?.dataType.rawValue) })
+
+          let p2Cfg = MLModelConfiguration(); p2Cfg.computeUnits = .all; p2Cfg.functionName = "decode"
+          let p2 = try! MLModel(contentsOf: dir.appendingPathComponent("decoder_part2.mlmodelc"), configuration: p2Cfg)
+          print("Decoder2 inputs:", p2.modelDescription.inputDescriptionsByName.mapValues { ($0.multiArrayConstraint?.shape, $0.multiArrayConstraint?.dataType.rawValue) })
+          print("Decoder2 outputs:", p2.modelDescription.outputDescriptionsByName.mapValues { ($0.multiArrayConstraint?.shape, $0.multiArrayConstraint?.dataType.rawValue) })
+
+          let runner = try! Qwen3AneRunner(dir: dir)
+          let text = try! runner.transcribe(wav)
+          print("TRANSCRIPT:", text)
+          SWIFT
+          # Expose private types for diagnostic compile on macOS
+          python3 - <<'PY'
+          s = open("Asr/Qwen3AneAsr.swift").read()
+          s = s.replace("@available(iOS 18.0, *)", "@available(macOS 15.0, iOS 18.0, *)")
+          s = s.replace("if #available(iOS 18.0, *)", "if #available(macOS 15.0, iOS 18.0, *)")
+          s = s.replace("guard #available(iOS 18.0, *)", "guard #available(macOS 15.0, iOS 18.0, *)")
+          s = s.replace("private struct Qwen3AneConfig", "struct Qwen3AneConfig")
+          s = s.replace("private final class Qwen3AneRunner", "final class Qwen3AneRunner")
+          # Remove CohereAsr/AsrText refs in Qwen3AneAsr wrapper so standalone swiftc compiles cleanly
+          idx = s.index("/// 本机离线语音识别（Qwen3-ASR-0.6B CoreML-ANE")
+          open("/tmp/qwen3_core.swift", "w").write(s[:idx])
+          PY
+          swiftc -O /tmp/qwen3_core.swift /tmp/diag.swift -o /tmp/diag
+          /tmp/diag
