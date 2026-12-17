@@ -2,12 +2,18 @@ name: build-sherpa-ios
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "all | diag | sherpa"
+        default: "all"
+        required: false
 
 permissions:
   contents: write
 
 jobs:
   build:
+    if: ${{ inputs.mode == 'all' || inputs.mode == 'sherpa' || inputs.mode == '' }}
     runs-on: macos-15
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -42,6 +48,7 @@ jobs:
             --notes "Built from k2-fsa/sherpa-onnx master ($(cd /tmp/sherpa-onnx && git rev-parse --short HEAD))"
 
   diag-qwen3:
+    if: ${{ inputs.mode == 'all' || inputs.mode == 'diag' || inputs.mode == '' }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -82,7 +89,7 @@ jobs:
 
       - name: Run Qwen3AneAsr diagnostic on macOS Apple Silicon
         run: |
-          cat > /tmp/diag.swift <<'SWIFT'
+          cat > /tmp/main.swift <<'SWIFT'
           import Foundation
           import CoreML
           import Accelerate
@@ -150,5 +157,5 @@ jobs:
           idx = s.index("/// 本机离线语音识别（Qwen3-ASR-0.6B CoreML-ANE")
           open("/tmp/qwen3_core.swift", "w").write(s[:idx])
           PY
-          swiftc -O /tmp/qwen3_core.swift /tmp/diag.swift -o /tmp/diag
+          swiftc -O /tmp/qwen3_core.swift /tmp/main.swift -o /tmp/diag
           /tmp/diag
