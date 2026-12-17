@@ -152,8 +152,10 @@ jobs:
           s = s.replace("guard #available(iOS 18.0, *)", "guard #available(macOS 15.0, iOS 18.0, *)")
           s = s.replace("private struct Qwen3AneConfig", "struct Qwen3AneConfig")
           s = s.replace("private final class Qwen3AneRunner", "final class Qwen3AneRunner")
-          s = s.replace("c.computeUnits = .cpuAndNeuralEngine", "c.computeUnits = .cpuAndGPU")
-          s = s.replace("generated.count < 256", "generated.count < 5")
+          s = s.replace("c.computeUnits = .cpuAndNeuralEngine", "c.computeUnits = .cpuOnly")
+          s = s.replace("generated.count < 256", "generated.count < 8")
+          s = s.replace("encoder = try Self.loadML", 'print("Loading encoder..."); fflush(stdout); encoder = try Self.loadML')
+          s = s.replace("loadedParts.append(", 'print("Loading part", i); fflush(stdout); loadedParts.append(')
           s = s.replace("let o = out.dataPointer.assumingMemoryBound(to: Float16.self)", 'print("ENC_OUT shape:", out.shape, "strides:", out.strides, "dtype:", out.dataType.rawValue); fflush(stdout); let o = out.dataPointer.assumingMemoryBound(to: Float16.self)')
           s = s.replace("var next = Self.argmax(logits)", 'print("LOGITS shape:", logits.shape, "strides:", logits.strides, "dtype:", logits.dataType.rawValue); fflush(stdout); var next = Self.argmax(logits); print("FIRST_TOK:", next, "raw:", tokenizer.decode([Int(next)])); fflush(stdout)')
           s = s.replace("generated.append(next)", 'generated.append(next); print("TOK:", next, "raw:", tokenizer.decode([Int(next)])); fflush(stdout)')
@@ -162,4 +164,4 @@ jobs:
           open("/tmp/qwen3_core.swift", "w").write(s[:idx])
           PY
           swiftc -O /tmp/qwen3_core.swift /tmp/main.swift -o /tmp/diag
-          python3 -c 'import subprocess; subprocess.run(["/tmp/diag"], timeout=150)' || echo "DIAG_EXIT=$?"
+          python3 -c 'import subprocess; subprocess.run(["/tmp/diag"], timeout=480)' || echo "DIAG_EXIT=$?"
