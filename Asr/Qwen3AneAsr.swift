@@ -291,7 +291,8 @@ private final class Qwen3AneRunner {
         parts = loadedParts
         states = loadedParts.map { $0.decode.makeState() }
         let theta = Float(cfg.rope_theta)
-        invFreq = (0..<(cfg.head_dim / 2)).map { 1.0 / powf(theta, Float(2 * $0) / Float(cfg.head_dim)) }
+        let headDim = cfg.head_dim
+        invFreq = (0..<(headDim / 2)).map { 1.0 / powf(theta, Float(2 * $0) / Float(headDim)) }
         one = try DecInputs(slots: 1, cfg: cfg)
         many = try DecInputs(slots: cfg.prefill, cfg: cfg)
     }
