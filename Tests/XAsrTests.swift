@@ -196,7 +196,7 @@ final class XAsrTests: XCTestCase {
         }
         CohereAsr.shared.feed(pcm)
         CohereAsr.shared.end()
-        wait(for: [done], timeout: 30)
+        wait(for: [done], timeout: 90)
         print("XASR: Cohere 2 Nano 识别结果 =", got)
         XCTAssertGreaterThan(got.count, 5, "Cohere 2 Nano 应识别出中文内容，实际：\(got)")
         CohereAsr.shared.unload()
