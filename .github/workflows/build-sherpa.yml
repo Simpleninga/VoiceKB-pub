@@ -40,8 +40,9 @@ jobs:
           ZIP=$(ls /tmp/sherpa-onnx/build-ios-shared-sherpa-with-static-onnxruntime/sherpa-onnx-*-ios-shared-onnxruntime-static.xcframework.zip | head -n 1)
           cp "$ZIP" /tmp/SherpaOnnxC-cohere-v2.xcframework.zip
           shasum -a 256 /tmp/SherpaOnnxC-cohere-v2.xcframework.zip | tee /tmp/sha256.txt
-          gh release delete sherpa-cohere-v2 --yes || true
+          gh release delete sherpa-cohere-v2 -R ${{ github.repository }} --yes || true
           gh release create sherpa-cohere-v2 \
+            -R ${{ github.repository }} \
             /tmp/SherpaOnnxC-cohere-v2.xcframework.zip \
             /tmp/sha256.txt \
             --title "SherpaOnnxC iOS (with Cohere Transcribe 2.0 Nano v2)" \
@@ -142,8 +143,10 @@ jobs:
           print("Decoder2 outputs:", p2.modelDescription.outputDescriptionsByName.mapValues { ($0.multiArrayConstraint?.shape, $0.multiArrayConstraint?.dataType.rawValue) })
 
           let runner = try! Qwen3AneRunner(dir: dir)
+          fflush(stdout)
           let text = try! runner.transcribe(wav)
           print("TRANSCRIPT:", text)
+          fflush(stdout)
           SWIFT
           # Expose private types for diagnostic compile on macOS
           python3 - <<'PY'
@@ -153,6 +156,11 @@ jobs:
           s = s.replace("guard #available(iOS 18.0, *)", "guard #available(macOS 15.0, iOS 18.0, *)")
           s = s.replace("private struct Qwen3AneConfig", "struct Qwen3AneConfig")
           s = s.replace("private final class Qwen3AneRunner", "final class Qwen3AneRunner")
+          s = s.replace("c.computeUnits = .cpuAndNeuralEngine", "c.computeUnits = .cpuOnly")
+          s = s.replace("generated.count < 256", "generated.count < 20")
+          s = s.replace("let o = out.dataPointer.assumingMemoryBound(to: Float16.self)", 'print("ENC_OUT shape:", out.shape, "strides:", out.strides, "dtype:", out.dataType.rawValue); fflush(stdout); let o = out.dataPointer.assumingMemoryBound(to: Float16.self)')
+          s = s.replace("var next = Self.argmax(logits)", 'print("LOGITS shape:", logits.shape, "strides:", logits.strides, "dtype:", logits.dataType.rawValue); fflush(stdout); var next = Self.argmax(logits); print("FIRST_TOK:", next); fflush(stdout)')
+          s = s.replace("generated.append(next)", 'generated.append(next); print("TOK:", next); fflush(stdout)')
           # Remove CohereAsr/AsrText refs in Qwen3AneAsr wrapper so standalone swiftc compiles cleanly
           idx = s.index("/// 本机离线语音识别（Qwen3-ASR-0.6B CoreML-ANE")
           open("/tmp/qwen3_core.swift", "w").write(s[:idx])
