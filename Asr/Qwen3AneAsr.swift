@@ -306,12 +306,16 @@ private final class Qwen3AneRunner {
         }
     }
 
+    var diagInfo = ""
+
     private func encodeAudio(_ samples: [Float]) throws -> [[Float16]] {
         let (melData, frames) = melExtractor.extract(samples)
         guard frames > 0 else { return [] }
+        let melMin = melData.min() ?? 0, melMax = melData.max() ?? 0
         let window = cfg.window_frames, hidden = cfg.hidden_size
         var rows: [[Float16]] = []
         var start = 0
+        var encInfo = ""
         while start < frames {
             let n = min(window, frames - start)
             let p = encMel.dataPointer.assumingMemoryBound(to: Float16.self)
@@ -328,6 +332,9 @@ private final class Qwen3AneRunner {
 
             let out = try encoder.prediction(from: MLDictionaryFeatureProvider(dictionary: ["mel": encMel, "token_mask": encMask]))
                 .featureValue(for: "audio_embeddings")!.multiArrayValue!
+            if encInfo.isEmpty {
+                encInfo = "enc=\(out.shape.map(\.intValue))/\(out.strides.map(\.intValue))/t\(out.dataType.rawValue)"
+            }
             let o = out.dataPointer.assumingMemoryBound(to: Float16.self)
             let stride = out.strides[1].intValue
             for i in 0..<valid {
@@ -335,6 +342,7 @@ private final class Qwen3AneRunner {
             }
             start += n
         }
+        diagInfo = String(format: "f=%d mel=[%.2f,%.2f] r=%d %@", frames, melMin, melMax, rows.count, encInfo)
         return rows
     }
 
@@ -361,15 +369,21 @@ private final class Qwen3AneRunner {
             done = end
         }
         var logits = try run(rows[(rows.count - 1)...], one, position: &position)
+        let logInfo = "log=\(logits.shape.map(\.intValue))/\(logits.strides.map(\.intValue))/t\(logits.dataType.rawValue)"
         var next = Self.argmax(logits)
         if next == Self.imEnd { next = Self.argmax(logits, skipping: Self.imEnd) }
         var generated: [Int32] = [next]
+        var sameRun = 1
 
         while next != Self.imEnd, generated.count < 256, position < cfg.max_seq {
+            let prev = next
             logits = try run([embed(next)][...], one, position: &position)
             next = Self.argmax(logits)
             generated.append(next)
+            sameRun = (next == prev) ? sameRun + 1 : 1
+            if sameRun >= 12 { break }
         }
+        diagInfo += " \(logInfo) toks=\(generated.prefix(8).map(String.init).joined(separator: ",")) n=\(generated.count)"
         let text = tokenizer.decode(generated.filter { $0 != Self.imEnd }.map { Int($0) })
         if let r = text.range(of: "<asr_text>") {
             return String(text[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -541,7 +555,7 @@ final class Qwen3AneAsr: @unchecked Sendable {
                 let out = AsrText.clean(parts.joined())
                 let spent = Date().timeIntervalSince(t)
                 resetTries()
-                log?(String(format: "Qwen3-ASR ANE 说了 %.1f 秒，解码用 %.2f 秒", audioSec, spent))
+                log?(String(format: "Qwen3-ASR ANE 说了 %.1f 秒，解码用 %.2f 秒 [%@]", audioSec, spent, r.diagInfo))
                 cb?(out, true, nil)
             } catch {
                 resetTries()
