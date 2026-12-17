@@ -7,7 +7,7 @@ import SwiftUI
 final class TapSink: @unchecked Sendable {
     private let lock = NSLock()
     private var request: SFSpeechAudioBufferRecognitionRequest?
-    private var toXAsr = false
+    private var localKind: LocalAsrKind? = nil
     private let resampler = Resampler16k()
     private var lastBeat: TimeInterval = 0
 
@@ -15,15 +15,22 @@ final class TapSink: @unchecked Sendable {
         lock.lock(); request = r; lock.unlock()
     }
 
-    func setXAsr(_ on: Bool) {
-        lock.lock(); toXAsr = on; lock.unlock()
+    func setLocal(_ kind: LocalAsrKind?) {
+        lock.lock(); localKind = kind; lock.unlock()
     }
 
     func feed(_ buf: AVAudioPCMBuffer) {
-        lock.lock(); let r = request, x = toXAsr; lock.unlock()
+        lock.lock(); let r = request, k = localKind; lock.unlock()
         r?.append(buf)
-        if x { XAsr.shared.feed(resampler.convert(buf)) }
-        if r != nil || x { Hub.shared.push(levels: Self.levels(of: buf)) }   // 说话时才算音量，待命时不费这个电
+        if let k {
+            let pcm = resampler.convert(buf)
+            switch k {
+            case .xasr: XAsr.shared.feed(pcm)
+            case .cohere: CohereAsr.shared.feed(pcm)
+            case .qwen3: Qwen3AneAsr.shared.feed(pcm)
+            }
+        }
+        if r != nil || k != nil { Hub.shared.push(levels: Self.levels(of: buf)) }   // 说话时才算音量，待命时不费这个电
         let now = Date().timeIntervalSince1970
         if now - lastBeat >= 1 { lastBeat = now; Hub.shared.hb = now }   // 每秒一次心跳：键盘靠它知道 App 还活着
     }
@@ -69,7 +76,7 @@ final class Dictation: ObservableObject {
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
-    private var usingXAsr = false            // 这次录音走的是 X-ASR（设置里选的 + 模型下好了）
+    private var activeLocal: LocalAsrKind? = nil  // 这次录音走的是哪个本机模型（nil = 苹果识别）
     private var gen = 0                      // 第几次录音（也是发给键盘的 sid）
     private var taskSeq = 0                  // 这次录音里第几个识别任务，旧任务的回调靠它认出来丢掉
     private var taskStart = Date()
@@ -130,6 +137,8 @@ final class Dictation: ObservableObject {
         refreshPerms()
         refreshHot()
         XAsr.shared.log = { s in Task { @MainActor in Dictation.shared.log(s) } }
+        CohereAsr.shared.log = { s in Task { @MainActor in Dictation.shared.log(s) } }
+        Qwen3AneAsr.shared.log = { s in Task { @MainActor in Dictation.shared.log(s) } }
         AsrModel.shared.ensure()
         publish()
     }
@@ -283,7 +292,21 @@ final class Dictation: ObservableObject {
         }
         engineRunning = true
         log("录音引擎启动，后台待命（\(routeText())；\(Int(fmt.sampleRate)) Hz；降噪\(input.isVoiceProcessingEnabled ? "开" : "关")）")
-        if AsrModel.shared.usable { XAsr.shared.preload(dir: AsrModel.shared.dir) }      // 先加载好，开口就能出字
+        preloadLocal()      // 先加载好当前选中的本机模型，开口就能用
+    }
+
+    func preloadLocal() {
+        guard let kind = AsrModel.shared.activeLocalKind else { return }
+        let d = AsrModel.shared.dir(for: kind)
+        // 切引擎后释放其余本机模型，避免多个大模型同时占内存
+        if kind != .xasr { XAsr.shared.unload() }
+        if kind != .cohere { CohereAsr.shared.unload() }
+        if kind != .qwen3 { Qwen3AneAsr.shared.unload() }
+        switch kind {
+        case .xasr: XAsr.shared.preload(dir: d)
+        case .cohere: CohereAsr.shared.preload(dir: d)
+        case .qwen3: Qwen3AneAsr.shared.preload(dir: d)
+        }
     }
 
     /// 背景降噪：苹果的语音处理（压背景噪音、回声消除），要在引擎启动前、读麦克风格式前设好。
@@ -332,6 +355,8 @@ final class Dictation: ObservableObject {
         engineRunning = false
         Hub.shared.hb = 0
         XAsr.shared.unload()
+        CohereAsr.shared.unload()
+        Qwen3AneAsr.shared.unload()
         publish()
     }
 
@@ -559,8 +584,8 @@ final class Dictation: ObservableObject {
 
     private func beginRecording() {
         guard state == "idle" else { return }
-        let useXAsr = AsrModel.shared.usable
-        if !useXAsr {
+        let localKind = AsrModel.shared.activeLocalKind
+        if localKind == nil {
             guard let recognizer, recognizer.isAvailable else { fail("语音识别现在不可用"); return }
         }
         if engine.isRunning, Date().timeIntervalSince1970 - Hub.shared.hb > 3 {      // 引擎开着但几秒没收到声音：这次录出来只会是「没听到内容」，先重启
@@ -578,7 +603,7 @@ final class Dictation: ObservableObject {
         altHints = []
         Hub.shared.clearLevels()
         quickRestarts = 0
-        if useXAsr { startXAsr() } else if let recognizer { startTask(recognizer) }
+        if let localKind { startLocal(localKind) } else if let recognizer { startTask(recognizer) }
         partial = ""
         state = "recording"
         recStart = Date()
@@ -617,17 +642,26 @@ final class Dictation: ObservableObject {
         sink.set(req)
     }
 
-    /// X-ASR：一次录音一路流，出来的文字是累积的；声音由 TapSink 转成 16 kHz 喂给它
-    private func startXAsr() {
-        usingXAsr = true
+    /// 本机模型（X-ASR 流式 / Cohere 2 Nano 整句 / Qwen3-ASR ANE 整句）：声音由 TapSink 转成 16 kHz 喂给它
+    private func startLocal(_ kind: LocalAsrKind) {
+        activeLocal = kind
         taskSeq += 1
         let t = taskSeq
-        XAsr.shared.begin(dir: AsrModel.shared.dir, hotwords: AsrText.hotwords(hotwords(limit: 200))) { [weak self] text, isFinal, err in
+        let d = AsrModel.shared.dir(for: kind)
+        let cb: (String?, Bool, String?) -> Void = { [weak self] text, isFinal, err in
             DispatchQueue.main.async {      // 不用 Task：文字要按出来的顺序到
                 MainActor.assumeIsolated { self?.onRecognition(t, text: text, isFinal: isFinal, err: err, hints: []) }
             }
         }
-        sink.setXAsr(true)
+        switch kind {
+        case .xasr:
+            XAsr.shared.begin(dir: d, hotwords: AsrText.hotwords(hotwords(limit: 200)), onText: cb)
+        case .cohere:
+            CohereAsr.shared.begin(dir: d, onText: cb)
+        case .qwen3:
+            Qwen3AneAsr.shared.begin(dir: d, onText: cb)
+        }
+        sink.setLocal(kind)
     }
 
     func stopRecording() {
@@ -637,14 +671,26 @@ final class Dictation: ObservableObject {
         Hub.shared.clearLevels()
         publish()
         autoStop?.invalidate()
-        if usingXAsr {
-            sink.setXAsr(false)
-            XAsr.shared.end()
+        let timeoutSec: TimeInterval
+        if let kind = activeLocal {
+            sink.setLocal(nil)
+            switch kind {
+            case .xasr:
+                XAsr.shared.end()
+                timeoutSec = 8
+            case .cohere:
+                CohereAsr.shared.end()
+                timeoutSec = 25
+            case .qwen3:
+                Qwen3AneAsr.shared.end()
+                timeoutSec = 30
+            }
         } else {
             request?.endAudio()
+            timeoutSec = 5
         }
         finishTimer?.invalidate()
-        finishTimer = Timer.scheduledTimer(withTimeInterval: usingXAsr ? 8 : 5, repeats: false) { [weak self] _ in
+        finishTimer = Timer.scheduledTimer(withTimeInterval: timeoutSec, repeats: false) { [weak self] _ in
             Task { @MainActor in self?.finish() }   // 识别迟迟不给最终结果：用最后一次的中间结果
         }
     }
@@ -661,11 +707,12 @@ final class Dictation: ObservableObject {
 
     private func onRecognition(_ t: Int, text: String?, isFinal: Bool, err: String?, hints: [String]) {
         guard t == taskSeq, !finished else { return }
-        if usingXAsr, let err { fail(err); return }
+        let isLocal = activeLocal != nil
+        if isLocal, let err { fail(err); return }
         for h in hints where !altHints.contains(h) { altHints.append(h) }
         if altHints.count > 12 { altHints.removeFirst(altHints.count - 12) }
         if let text, !text.isEmpty {
-            if usingXAsr { segs.replace(text) } else if segs.update(text) { log("停顿后识别器从头重来，前面的话已接上") }
+            if isLocal { segs.replace(text) } else if segs.update(text) { log("停顿后识别器从头重来，前面的话已接上") }
             partial = SpeechSegments.remainder(segs.text, skipping: cutBase)
             if state == "recording" { publish() }
         }
@@ -695,10 +742,14 @@ final class Dictation: ObservableObject {
         task = nil
         sink.set(nil)
         request = nil
-        if usingXAsr {
-            sink.setXAsr(false)
-            XAsr.shared.cancel()      // 已经正常收尾的话这里什么也不做
-            usingXAsr = false
+        if let kind = activeLocal {
+            sink.setLocal(nil)
+            switch kind {
+            case .xasr: XAsr.shared.cancel()
+            case .cohere: CohereAsr.shared.cancel()
+            case .qwen3: Qwen3AneAsr.shared.cancel()
+            }
+            activeLocal = nil
         }
     }
 

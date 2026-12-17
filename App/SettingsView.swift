@@ -13,6 +13,8 @@ struct SettingsView: View {
     @AppStorage("style") private var style = "light"
     @State private var serviceMsg = "检查中…"
 
+    private var selectedLocal: LocalAsrKind? { LocalAsrKind(rawValue: engine) }
+
     var body: some View {
         Form {
             Section {
@@ -31,20 +33,53 @@ struct SettingsView: View {
                 HStack(spacing: 12) {
                     IconBadge(systemImage: "cpu", color: Color(uiColor: .systemTeal))
                     Picker("识别引擎", selection: $engine) {
-                        Text("X-ASR").tag("xasr")
+                        Text("X-ASR（流式）").tag("xasr")
+                        Text("Cohere 2 Nano（整句）").tag("cohere")
+                        Text("Qwen3-ASR ANE（整句）").tag("qwen3")
                         Text("苹果").tag("apple")
                     }
                     .pickerStyle(.menu)
                 }
 
-                if engine == "xasr" {
-                    LabeledContent {
-                        Text(XAsr.shared.gaveUp ? "连续出错，暂用苹果识别" : model.status)
-                            .foregroundStyle(model.ready && !XAsr.shared.gaveUp ? Brand.deep : Color.secondary)
-                    } label: {
-                        HStack(spacing: 12) {
-                            IconBadge(systemImage: "arrow.down.circle", color: Color(uiColor: .systemBlue))
-                            Text("语音模型")
+                if let local = selectedLocal {
+                    VStack(alignment: .leading, spacing: 8) {
+                        LabeledContent {
+                            Text(local.gaveUp ? "连续出错，暂用苹果识别" : model.status)
+                                .foregroundStyle(model.ready && !local.gaveUp ? Brand.deep : Color.secondary)
+                                .multilineTextAlignment(.trailing)
+                        } label: {
+                            HStack(spacing: 12) {
+                                IconBadge(systemImage: "arrow.down.circle", color: Color(uiColor: .systemBlue))
+                                Text("语音模型")
+                            }
+                        }
+
+                        if model.downloading == local {
+                            ProgressView(value: model.progress)
+                                .tint(Brand.green)
+                            HStack {
+                                Spacer()
+                                Button("暂停下载", role: .destructive) {
+                                    model.cancelDownload()
+                                }
+                                .font(.footnote)
+                            }
+                        } else if !model.ready, local.systemSupported {
+                            HStack {
+                                Spacer()
+                                Button(model.progress > 0 ? "继续下载" : "开始下载") {
+                                    model.ensure(userInitiated: true)
+                                }
+                                .font(.footnote)
+                            }
+                        } else if model.ready {
+                            HStack {
+                                Spacer()
+                                Button("删除模型释放空间", role: .destructive) {
+                                    model.removeModel(local)
+                                }
+                                .font(.footnote)
+                            }
                         }
                     }
                 } else {
@@ -56,11 +91,7 @@ struct SettingsView: View {
             } header: {
                 Text("语音")
             } footer: {
-                if engine == "xasr" {
-                    Text("中英混说更准，在手机上识别，声音不出手机。模型约 170MB，连 Wi-Fi 时自动下载，下好之前先用苹果识别")
-                } else {
-                    Text(d.onDeviceOK ? "离线识别，声音不出手机" : "这台设备不支持，会走苹果云端")
-                }
+                footerText
             }
 
             Section {
@@ -128,12 +159,34 @@ struct SettingsView: View {
             }
         }
         .navigationTitle("设置")
-        .task { serviceMsg = await Server.check() ?? "正常" }
+        .task {
+            model.refreshStatus()
+            serviceMsg = await Server.check() ?? "正常"
+        }
         .onChange(of: engine) { _, _ in
-            XAsr.shared.resetTries()
-            AsrModel.shared.ensure()
+            selectedLocal?.resetTries()
+            model.ensure(userInitiated: true)
+            if d.engineRunning { d.preloadLocal() }
         }
         .onChange(of: denoise) { _, _ in Dictation.shared.denoiseChanged() }
+    }
+
+    @ViewBuilder
+    private var footerText: some View {
+        switch selectedLocal {
+        case .xasr:
+            Text("真流式边说边出字，中英混说准，支持热词。模型约 162MB，自动下载，下好之前先用苹果识别")
+        case .cohere:
+            Text("Cohere Transcribe 2 Nano（约 910MB）：整句离线识别，纯 CPU 极速、自带标点与去口水词。走中国境内镜像（hf-mirror）断点续传下载")
+        case .qwen3:
+            if Qwen3AneAsr.isSupported {
+                Text("Qwen3-ASR 0.6B（约 1.05GB）：全量运行在苹果神经引擎（ANE），中英混说裸字错率极低。走中国境内镜像（hf-mirror）断点续传下载，首次加载需编译数秒")
+            } else {
+                Text("Qwen3-ASR CoreML-ANE 需要 iOS 18 或以上系统，当前设备不可用，将自动退回苹果识别")
+            }
+        case nil:
+            Text(d.onDeviceOK ? "离线识别，声音不出手机" : "这台设备不支持，会走苹果云端")
+        }
     }
 
     private var version: String {

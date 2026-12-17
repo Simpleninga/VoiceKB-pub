@@ -152,4 +152,33 @@ final class XAsrTests: XCTestCase {
         wait(for: [done], timeout: 20)
         XAsr.shared.resetTries()
     }
+
+    func testCohereSilenceAndSplit() {
+        XCTAssertTrue(CohereAsr.isSilence([Float](repeating: 0, count: 4000)))
+        let tone = (0..<16_000).map { 0.25 * sinf(Float($0) * 2 * .pi * 440 / 16_000) }
+        XCTAssertFalse(CohereAsr.isSilence(tone))
+        let long = [Float](repeating: 0.1, count: 16_000 * 50)
+        let chunks = CohereAsr.splitChunks(long, maxLen: 16_000 * 26)
+        XCTAssertGreaterThanOrEqual(chunks.count, 2)
+        XCTAssertEqual(chunks.reduce(0) { $0 + $1.count }, long.count)
+    }
+
+    func testWhisperMelExtractorShape() {
+        let ext = WhisperMelExtractor()
+        let pcm = (0..<16_000).map { 0.2 * sinf(Float($0) * 2 * .pi * 440 / 16_000) }
+        let (data, frames) = ext.extract(pcm)
+        XCTAssertEqual(frames, 100)
+        XCTAssertEqual(data.count, 128 * 100)
+        XCTAssertFalse(data.contains(where: { $0.isNaN || $0.isInfinite }))
+    }
+
+    func testQwen3BpeTokenizerRoundtrip() throws {
+        let tok = Qwen3BpeTokenizer()
+        let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("qwen3-vocab-test.json")
+        let vocab: [String: Int] = ["language": 10, "ĠChinese": 11, "Hello": 12]
+        try JSONEncoder().encode(vocab).write(to: tmp)
+        try tok.load(from: tmp)
+        XCTAssertEqual(tok.encodeSimple("language Chinese"), [10, 11])
+        XCTAssertEqual(tok.decode([12, 151645]), "Hello")
+    }
 }

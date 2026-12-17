@@ -19,8 +19,8 @@ jobs:
       # X-ASR 模型只给下面的端到端测试用，App 里的模型是第一次打开时从服务器下的
       - name: Fetch sherpa-onnx framework and X-ASR model
         run: |
-          curl -fsSL -o /tmp/so.tgz https://pub.dev/api/archives/sherpa_onnx_ios-2.0.1.tar.gz
-          echo "1858f3710c1d9da2ed880a65d7524fa5748c4f51b99740d9ca86ee210f74cada  /tmp/so.tgz" | shasum -a 256 -c -
+          curl -fsSL -o /tmp/so.tgz https://pub.dev/api/archives/sherpa_onnx_ios-2.0.4.tar.gz
+          echo "80e6a595155acdcf12fa5027668b697979e97ae2b9cda05de640fa5b4e386a07  /tmp/so.tgz" | shasum -a 256 -c -
           mkdir -p /tmp/so Vendor
           tar xzf /tmp/so.tgz -C /tmp/so
           cp -R /tmp/so/ios/sherpa_onnx_ios/SherpaOnnxC.xcframework Vendor/
