@@ -88,6 +88,8 @@ final class Dictation: ObservableObject {
     private var pendingStart = false         // 开始录音在等权限，用户松手了就取消
     private var finished = true
     private var wantEngine = false
+    private var audioInterrupted = false
+    private var configuredDenoise: Bool?
     private var deadline = Date.distantPast // 保活到什么时候
     private var leaving = false             // 这次录音是键盘收起 / 离开时停的：收完尾就不再待命，手机的麦克风指示马上灭（用户 11-07；设成「一直开」的照旧）
     private var recStart = Date()
@@ -127,8 +129,14 @@ final class Dictation: ObservableObject {
         }
         RunLoop.main.add(t, forMode: .common)
         tick = t
-        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.restartEngine() }
+        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] notification in
+            guard let changedEngine = notification.object as? AVAudioEngine else { return }
+            Task { @MainActor in
+                // 修改语音处理模式也会发通知。旧引擎的延迟通知不能重启新引擎，
+                // 已成功启动的新引擎也不用因自己的配置通知再次重建。
+                guard let self, self.engine === changedEngine, !changedEngine.isRunning else { return }
+                self.restartEngine()
+            }
         }
         NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
             let type = (n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init(rawValue:))
@@ -233,10 +241,20 @@ final class Dictation: ObservableObject {
 
     // MARK: 录音引擎（后台保活就靠它一直转着）
 
-    private func ensureEngine() throws {
+    private func ensureEngine(forDictation: Bool? = nil) throws {
+        guard !audioInterrupted else {
+            throw NSError(domain: "VoiceKB", code: 2, userInfo: [NSLocalizedDescriptionKey: "麦克风正在被系统通话或 Siri 使用"])
+        }
         wantEngine = true
-        guard !engine.isRunning else { return }
+        let capturing = forDictation ?? (state == "recording")
+        let denoise = UserDefaults.standard.object(forKey: "denoise") as? Bool ?? true
         let s = AVAudioSession.sharedInstance()
+        if engine.isRunning {
+            let needsVoiceProcessing = wantsVoiceProcessing(s, capturing: capturing, denoise: denoise)
+            guard engine.inputNode.isVoiceProcessingEnabled != needsVoiceProcessing || configuredDenoise != denoise else { return }
+            // 保持音频会话激活，只重建输入图；避免为了开口或松手去中断其他 App。
+            resetAudioGraph()
+        }
         // 蓝牙只开 A2DP（高音质输出），不能开 .allowBluetooth（HFP 通话模式）：开了以后一连耳机，系统就把耳机切成电话音质——
         // 正在听的歌变糊、音量突变，耳机麦克风也只有窄带，识别很差；还会因为「后台不许打断别人」让引擎重启报 !int（10-25 实测）。
         // 这样耳机只管放声音，收音一律用手机自己的麦克风。
@@ -245,6 +263,14 @@ final class Dictation: ObservableObject {
         // 跟 mixWithOthers 无关、App 关不掉）——后台待命全程也如此（用户 10-29：待命时锁屏/通知都没声音）。
         // 这个开关（iOS 13+）让系统提示音照常响；代价是它们偶尔会混进听写音频，对识别影响很小
         do { try s.setAllowHapticsAndSystemSoundsDuringRecording(true) } catch { log("系统提示音开关没设上：\(error.localizedDescription)") }
+        // 新机型优先用系统的输入回声消除，不启用会压低其他 App 的通话处理。
+        if #available(iOS 18.2, *) {
+            let preferEcho = denoise && s.isEchoCancelledInputAvailable
+            if s.prefersEchoCancelledInput != preferEcho {
+                do { try s.setPrefersEchoCancelledInput(preferEcho) }
+                catch { log("原生输入回声消除未启用：\(error.localizedDescription)", remote: false) }
+            }
+        }
         try s.setActive(true)
         // 收音一律用手机麦克风。setPreferredInput 只在 session 激活后生效，失败要留痕（不能 try? 吞掉，否则掉进 HFP 也查不到）。
         preferBuiltInMic(s)
@@ -256,8 +282,9 @@ final class Dictation: ObservableObject {
             try s.setActive(true)
             preferBuiltInMic(s)
         }
+        let useVoiceProcessing = wantsVoiceProcessing(s, capturing: capturing, denoise: denoise)
         var input = engine.inputNode
-        applyDenoise(input)
+        applyDenoise(input, enabled: useVoiceProcessing)
         var fmt = input.outputFormat(forBus: 0)
         if fmt.sampleRate <= 0 || fmt.channelCount == 0 {
             // 这个引擎的输入格式卡在 0 Hz 不再更新（10-27 戴耳机后，同一个引擎重试十几分钟、隔几个小时都读到 0）：换一个全新的引擎对象再读一次。
@@ -265,7 +292,7 @@ final class Dictation: ObservableObject {
             input.removeTap(onBus: 0)
             engine = AVAudioEngine()
             input = engine.inputNode
-            applyDenoise(input)
+            applyDenoise(input, enabled: useVoiceProcessing)
             fmt = input.outputFormat(forBus: 0)
             let avail = s.availableInputs?.map { $0.portType.rawValue }.joined(separator: "+") ?? "无"
             log("麦克风格式 0 Hz，换了新引擎：现在 \(Int(fmt.sampleRate)) Hz \(fmt.channelCount) 声道；\(routeText())；可用输入 \(avail)；系统说有输入=\(s.isInputAvailable)")
@@ -290,8 +317,10 @@ final class Dictation: ObservableObject {
             engine.prepare()
             try engine.start()
         }
+        configuredDenoise = denoise
         engineRunning = true
-        log("录音引擎启动，后台待命（\(routeText())；\(Int(fmt.sampleRate)) Hz；降噪\(input.isVoiceProcessingEnabled ? "开" : "关")）")
+        let profile = input.isVoiceProcessingEnabled ? "仅听写通话降噪" : nativeEchoEnabled(s) ? "系统输入回声消除" : "不压低媒体"
+        log("录音引擎启动，\(capturing ? "听写" : "后台待命")（\(routeText())；\(Int(fmt.sampleRate)) Hz；\(profile)）")
         preloadLocal()      // 先加载好当前选中的本机模型，开口就能用
     }
 
@@ -309,17 +338,51 @@ final class Dictation: ObservableObject {
         }
     }
 
-    /// 背景降噪：苹果的语音处理（压背景噪音、回声消除），要在引擎启动前、读麦克风格式前设好。
-    /// 只对这台手机自己放的声音有参考信号，电脑外放的人声只能压低一些。开着时别的 App 的音乐别被压低（.min）
-    private func applyDenoise(_ input: AVAudioInputNode) {
-        let on = UserDefaults.standard.object(forKey: "denoise") as? Bool ?? true
-        guard input.isVoiceProcessingEnabled != on else { return }
+    private func nativeEchoEnabled(_ session: AVAudioSession) -> Bool {
+        if #available(iOS 18.2, *) { return session.isEchoCancelledInputEnabled }
+        return false
+    }
+
+    private func wantsVoiceProcessing(_ session: AVAudioSession, capturing: Bool, denoise: Bool) -> Bool {
+        let builtInOutput = session.currentRoute.outputs.contains {
+            $0.portType == .builtInSpeaker || $0.portType == .builtInReceiver
+        }
+        return RecordingAudioPolicy.useVoiceProcessing(capturing: capturing, denoise: denoise,
+                                                        nativeEcho: nativeEchoEnabled(session),
+                                                        builtInOutput: builtInOutput)
+    }
+
+    /// 语音处理只在实际听写、兼容性需要时使用；.min 仍会压低外部媒体。
+    private func applyDenoise(_ input: AVAudioInputNode, enabled: Bool) {
         do {
-            try input.setVoiceProcessingEnabled(on)
-            if on { input.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: false, duckingLevel: .min) }
+            if input.isVoiceProcessingEnabled != enabled { try input.setVoiceProcessingEnabled(enabled) }
+            if input.isVoiceProcessingEnabled {
+                input.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: true, duckingLevel: .min)
+            }
         } catch {
             log("背景降噪没设上：\(error.localizedDescription)")
         }
+    }
+
+    private func resetAudioGraph() {
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        engine = AVAudioEngine()
+        configuredDenoise = nil
+        engineRunning = false
+    }
+
+    private func restoreStandbyAudio() {
+        guard wantEngine, !audioInterrupted, engine.inputNode.isVoiceProcessingEnabled else { return }
+        if keepMin == 0 || (leaving && keepMin > 0) {
+            // 不再待命：直接释放会话，保留正在收尾使用的本机识别器。
+            resetAudioGraph()
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            Hub.shared.hb = 0
+            return
+        }
+        do { try ensureEngine(forDictation: false) }
+        catch { log("恢复无压低待命失败：\(error.localizedDescription)") }
     }
 
     /// 设置里开关降噪：引擎重起才生效；正在录音就等下一次
@@ -349,8 +412,7 @@ final class Dictation: ObservableObject {
 
     func stopEngine() {
         wantEngine = false
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        resetAudioGraph()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         engineRunning = false
         Hub.shared.hb = 0
@@ -361,18 +423,21 @@ final class Dictation: ObservableObject {
     }
 
     private func restartEngine() {
-        guard wantEngine else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        guard wantEngine, !audioInterrupted else { return }
+        resetAudioGraph()
         do { try ensureEngine(); log("音频设备变化，引擎已重启（\(routeText())）") } catch { log("引擎重启失败：\(error.localizedDescription)") }
     }
 
     private func interruption(_ type: AVAudioSession.InterruptionType?) {
         if type == .began {
+            audioInterrupted = true
             log("音频被打断（来电/Siri 等）")
             if state != "idle" { finish() }
-        } else if type == .ended, wantEngine {
-            do { try ensureEngine(); log("打断结束，引擎恢复") } catch { log("引擎恢复失败：\(error.localizedDescription)") }
+        } else if type == .ended {
+            audioInterrupted = false
+            if wantEngine {
+                do { try ensureEngine(); log("打断结束，引擎恢复") } catch { log("引擎恢复失败：\(error.localizedDescription)") }
+            }
         }
     }
 
@@ -418,7 +483,7 @@ final class Dictation: ObservableObject {
     /// 待命中却出了岔子就自己修：引擎被系统停了（键盘会当成「没待命」、点麦克风只能走跳转），或者引擎在转但好几秒没有声音进来
     /// （麦克风被别的 App，比如小芽通话占了）。日志里留一行，下次出事能看出原因；10 秒最多试一次
     private func heal() {
-        guard wantEngine, state == "idle", Date().timeIntervalSince(lastHeal) > 10 else { return }
+        guard wantEngine, !audioInterrupted, state == "idle", Date().timeIntervalSince(lastHeal) > 10 else { return }
         let silent = engineRunning && Date().timeIntervalSince1970 - Hub.shared.hb > 6
         guard !engineRunning || silent else { return }
         lastHeal = Date()
@@ -564,6 +629,7 @@ final class Dictation: ObservableObject {
         cleanup()
         gen += 1          // 还在等的润色结果对不上号了，回来也不发
         state = "idle"
+        restoreStandbyAudio()
         partial = ""
         errText = ""
         extendKeepalive()
@@ -590,10 +656,9 @@ final class Dictation: ObservableObject {
         }
         if engine.isRunning, Date().timeIntervalSince1970 - Hub.shared.hb > 3 {      // 引擎开着但几秒没收到声音：这次录出来只会是「没听到内容」，先重启
             log("录音前发现引擎没有声音进来，重启")
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
+            resetAudioGraph()
         }
-        do { try ensureEngine() } catch { fail("录音引擎启动失败：\(error.localizedDescription)"); return }
+        do { try ensureEngine(forDictation: true) } catch { fail("录音引擎启动失败：\(error.localizedDescription)"); return }
         gen += 1
         finished = false
         segs.clear()
@@ -686,9 +751,13 @@ final class Dictation: ObservableObject {
                 timeoutSec = 30
             }
         } else {
+            sink.set(nil)
             request?.endAudio()
             timeoutSec = 5
         }
+        // 已停止送音频：不用等模型或远端润色跑完才恢复网页音量。
+        restoreStandbyAudio()
+        publish()
         finishTimer?.invalidate()
         finishTimer = Timer.scheduledTimer(withTimeInterval: timeoutSec, repeats: false) { [weak self] _ in
             Task { @MainActor in self?.finish() }   // 识别迟迟不给最终结果：用最后一次的中间结果
@@ -758,6 +827,7 @@ final class Dictation: ObservableObject {
         finished = true
         let ctx = ctxBefore, hints = altHints      // cleanup 会清掉上文，先取走
         cleanup()
+        restoreStandbyAudio()
         let raw = fixed(partial.trimmingCharacters(in: .whitespacesAndNewlines))
         let secs = Date().timeIntervalSince(recStart)
         if raw.isEmpty {
@@ -828,6 +898,7 @@ final class Dictation: ObservableObject {
         errText = msg
         errTime = Date().timeIntervalSince1970
         state = "idle"
+        restoreStandbyAudio()
         partial = ""
         log(msg)
         if wantEngine { extendKeepalive() }
