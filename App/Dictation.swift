@@ -139,7 +139,7 @@ final class Dictation: ObservableObject {
         XAsr.shared.log = { s in Task { @MainActor in Dictation.shared.log(s) } }
         CohereAsr.shared.log = { s in Task { @MainActor in Dictation.shared.log(s) } }
         Qwen3AneAsr.shared.log = { s in Task { @MainActor in Dictation.shared.log(s) } }
-        AsrModel.shared.ensure()
+        Task { @MainActor in AsrModel.shared.ensure() }
         publish()
     }
 

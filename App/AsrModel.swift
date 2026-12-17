@@ -224,7 +224,9 @@ final class AsrModel: ObservableObject {
         refreshStatus()
         guard let kind = selectedKind, kind.systemSupported else { return }
         if isReady(kind) {
-            if Dictation.shared.engineRunning { Dictation.shared.preloadLocal() }
+            Task { @MainActor in
+                if Dictation.shared.engineRunning { Dictation.shared.preloadLocal() }
+            }
             return
         }
         if downloading == kind { return }
