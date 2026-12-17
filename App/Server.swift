@@ -59,8 +59,8 @@ enum Server {
     }
 
     /// 取模型文件的一段（esp-link 转发时不带 Range 头，所以放查询串）。
-    /// 地址倒着试：第一个是北京中转，只有 1M，走它下完要半小时还挤占遥控器的线路。只走 Wi-Fi
-    static func modelChunk(_ path: String, off: Int, len: Int) async throws -> Data {
+    /// 地址倒着试：第一个是北京中转，只有 1M，走它下完要半小时还挤占遥控器的线路。默认只走 Wi-Fi，可在设置中允许数据流量
+    static func modelChunk(_ path: String, off: Int, len: Int, allowCellular: Bool = false) async throws -> Data {
         let k = key
         guard !k.isEmpty else { throw Fail(msg: "安装包里没有服务密钥") }
         var lastErr: Error = Fail(msg: "连不上服务器")
@@ -68,8 +68,9 @@ enum Server {
             for h in hosts.reversed() {
                 guard let url = URL(string: "http://\(h)/kb/v1/model/\(path)?key=\(k)&off=\(off)&len=\(len)") else { continue }
                 var req = URLRequest(url: url, timeoutInterval: 60)
-                req.allowsExpensiveNetworkAccess = false
-                req.allowsConstrainedNetworkAccess = false
+                req.allowsCellularAccess = allowCellular
+                req.allowsExpensiveNetworkAccess = allowCellular
+                req.allowsConstrainedNetworkAccess = allowCellular
                 do {
                     let (data, resp) = try await URLSession.shared.data(for: req)
                     if (resp as? HTTPURLResponse)?.statusCode == 200 { return data }

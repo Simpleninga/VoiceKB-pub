@@ -215,7 +215,11 @@ final class AsrModel: ObservableObject {
         ((try? FileManager.default.attributesOfItem(atPath: u.path))?[.size] as? NSNumber)?.intValue ?? -1
     }
 
-    /// 打开 App、切引擎时调用；xasr 自动在 Wi-Fi 下静默下载，大模型也可自动开始或手动点击开始
+    var allowCellularDownload: Bool {
+        UserDefaults.standard.bool(forKey: "allowCellularDownload")
+    }
+
+    /// 打开 App、切引擎时调用；默认仅 Wi-Fi 下载，打开「允许数据流量下载」后也可走蜂窝网络
     func ensure(userInitiated: Bool = false) {
         refreshStatus()
         guard let kind = selectedKind, kind.systemSupported else { return }
@@ -245,12 +249,13 @@ final class AsrModel: ObservableObject {
                 guard let files = Self.specs[kind] else { return }
                 let total = files.reduce(0) { $0 + $1.size }
                 var before = 0
+                let allowCellular = allowCellularDownload
                 for f in files {
                     try Task.checkCancellation()
                     if kind == .xasr {
-                        try await fetchFromServer(kind: kind, f: f, before: before, total: total)
+                        try await fetchFromServer(kind: kind, f: f, before: before, total: total, allowCellular: allowCellular)
                     } else {
-                        try await fetchFromMirror(kind: kind, f: f, before: before, total: total, allowCellular: userInitiated)
+                        try await fetchFromMirror(kind: kind, f: f, before: before, total: total, allowCellular: allowCellular)
                     }
                     before += f.size
                 }
@@ -266,7 +271,7 @@ final class AsrModel: ObservableObject {
             } catch {
                 let noWifi = (error as? URLError)?.networkUnavailableReason != nil
                 if selectedKind == kind {
-                    status = noWifi ? "请连接 Wi-Fi 后重试" : "下载中断，点击继续（支持断点续传）"
+                    status = noWifi ? "仅限 Wi-Fi（可开启数据流量下载）" : "下载中断，点击继续（支持断点续传）"
                 }
                 Dictation.shared.log("\(kind.displayName) 模型没下完：\(error.localizedDescription)")
             }
@@ -294,7 +299,7 @@ final class AsrModel: ObservableObject {
 
     // MARK: - X-ASR 自有服务器分片下载
 
-    private func fetchFromServer(kind: LocalAsrKind, f: FileSpec, before: Int, total: Int) async throws {
+    private func fetchFromServer(kind: LocalAsrKind, f: FileSpec, before: Int, total: Int, allowCellular: Bool) async throws {
         let fm = FileManager.default
         let url = dir(for: kind).appendingPathComponent(f.name)
         let part = url.appendingPathExtension("part")
@@ -306,7 +311,7 @@ final class AsrModel: ObservableObject {
         var off = Int(try h.seekToEnd())
         while off < f.size {
             try Task.checkCancellation()
-            let d = try await Server.modelChunk("\(kind.folderId)/\(f.name)", off: off, len: min(Self.serverChunk, f.size - off))
+            let d = try await Server.modelChunk("\(kind.folderId)/\(f.name)", off: off, len: min(Self.serverChunk, f.size - off), allowCellular: allowCellular)
             guard !d.isEmpty else { throw Server.Fail(msg: "服务器没给数据") }
             try h.write(contentsOf: d)
             off += d.count
@@ -367,7 +372,9 @@ final class AsrModel: ObservableObject {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 300
-        cfg.allowsCellularAccess = allowCellular || true
+        cfg.allowsCellularAccess = allowCellular
+        cfg.allowsExpensiveNetworkAccess = allowCellular
+        cfg.allowsConstrainedNetworkAccess = allowCellular
         let session = URLSession(configuration: cfg)
         defer { session.invalidateAndCancel() }
 

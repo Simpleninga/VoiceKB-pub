@@ -11,7 +11,9 @@ struct SettingsView: View {
     @AppStorage("polish") private var polish = true
     @AppStorage("denoise") private var denoise = true
     @AppStorage("style") private var style = "light"
+    @AppStorage("allowCellularDownload") private var allowCellularDownload = false
     @State private var serviceMsg = "检查中…"
+    @State private var pendingDelete: LocalAsrKind? = nil
 
     private var selectedLocal: LocalAsrKind? { LocalAsrKind(rawValue: engine) }
 
@@ -76,11 +78,16 @@ struct SettingsView: View {
                             HStack {
                                 Spacer()
                                 Button("删除模型释放空间", role: .destructive) {
-                                    model.removeModel(local)
+                                    pendingDelete = local
                                 }
                                 .font(.footnote)
                             }
                         }
+                    }
+
+                    HStack(spacing: 12) {
+                        IconBadge(systemImage: "antenna.radiowaves.left.and.right", color: Brand.green)
+                        Toggle("允许数据流量下载", isOn: $allowCellularDownload)
                     }
                 } else {
                     HStack(spacing: 12) {
@@ -169,6 +176,24 @@ struct SettingsView: View {
             if d.engineRunning { d.preloadLocal() }
         }
         .onChange(of: denoise) { _, _ in Dictation.shared.denoiseChanged() }
+        .alert(
+            "确认删除模型？",
+            isPresented: Binding(
+                get: { pendingDelete != nil },
+                set: { if !$0 { pendingDelete = nil } }
+            ),
+            presenting: pendingDelete
+        ) { target in
+            Button("删除", role: .destructive) {
+                model.removeModel(target)
+                pendingDelete = nil
+            }
+            Button("取消", role: .cancel) {
+                pendingDelete = nil
+            }
+        } message: { target in
+            Text("将删除 \(target.displayName) 本地模型（约 \(target.sizeLabel)），之后如需使用需要重新下载。")
+        }
     }
 
     @ViewBuilder
